@@ -1,0 +1,47 @@
+import assert from 'node:assert/strict';
+import {localDatabase} from './local-db.mjs';
+import worker from '../public/_worker.js';
+const base='https://qa.example.test',DB=localDatabase(':memory:'),env={DB,DEMO_ACCESS_CODE:'qa-owner-code-12345678',RESEND_API_KEY:'fake-resend-token',EMAIL_FROM:'EduGlobal Ventures <qa@example.test>'};
+const emails=[],originalFetch=globalThis.fetch;
+globalThis.fetch=async(url,o)=>{assert.equal(new URL(url).hostname,'api.resend.com');emails.push(JSON.parse(o.body));return Response.json({id:'fake-'+emails.length})};
+const req=(path,body,cookie='')=>worker.fetch(new Request(base+path,{method:body?'POST':'GET',headers:{origin:base,cookie,'content-type':'application/json','cf-connecting-ip':'192.0.2.1'},...(body?{body:JSON.stringify(body)}:{})}),env);
+const test=async(path,body,cookie='',status=200)=>{const r=await req(path,body,cookie);assert.equal(r.status,status,path+' '+await r.clone().text());return r};
+const session=r=>r.headers.get('set-cookie').split(';')[0];
+const profile={name:'Fictional Student',email:'fictional@example.test',password:'old-password123',confirmPassword:'old-password123',phone:'0123456789',race:'Malay',gender:'Lelaki',schoolCategory:'Sekolah Rendah',myKad:'TEST123456789',homeAddress:'Test home',parentName:'Test Guardian',parentPhone:'0123456788',schoolCode:'AAA1234',schoolName:'Fictional School',schoolAddress:'Test school',registrationTerms:'on'};
+const state=c=>test('/api/state?mode=student',null,c).then(r=>r.json());
+const raw=()=>DB.prepare('SELECT state,revision FROM portal_state WHERE owner=?').bind('private-demo').first();
+try {
+ await test('/api/auth/register',{...profile,confirmPassword:'wrong'},'',400);
+ const student=session(await test('/api/auth/register',profile));
+ const admin=session(await test('/api/auth/admin',{code:env.DEMO_ACCESS_CODE}));
+ const unknown=await(await test('/api/auth/forgot-password',{email:'absent@example.test'})).json();
+ let count=emails.length;const known=await(await test('/api/auth/forgot-password',{email:profile.email})).json();assert.deepEqual(known,unknown);assert.equal(emails.length,count+1);
+ const token=emails.at(-1).text.match(/#public\/reset-password\/([a-f0-9]{64})/)[1];
+ assert(!JSON.stringify(await raw()).includes(token));assert(!JSON.stringify(await state(student)).includes('passwordReset'));assert(!JSON.stringify(await(await test('/api/state?mode=admin',null,admin)).json()).includes('passwordReset'));
+ await test('/api/auth/forgot-password',{email:profile.email});assert.equal(emails.length,count+1);
+ await test('/api/auth/reset-password',{token:'0'.repeat(64),password:'new-password123',confirmPassword:'new-password123'},'',400);
+ await test('/api/auth/reset-password',{token,password:'new-password123',confirmPassword:'not-matching'},'',400);
+ await test('/api/auth/reset-password',{token,password:'new-password123',confirmPassword:'new-password123'});
+ await test('/api/auth/reset-password',{token,password:'new-password123',confirmPassword:'new-password123'},'',400);
+ await test('/api/state?mode=student',null,student,401);
+ await test('/api/auth/login',{email:profile.email,password:profile.password},'',401);
+ const newCookie=session(await test('/api/auth/login',{email:profile.email,password:'new-password123'}));
+ await test('/api/auth/password',{current:'wrong',password:'changed-password123',confirmPassword:'changed-password123'},newCookie,403);
+ const changed=session(await test('/api/auth/password',{current:'new-password123',password:'changed-password123',confirmPassword:'changed-password123'},newCookie));
+ await test('/api/state?mode=student',null,newCookie,401);
+ assert.equal((await state(changed)).student.name,profile.name);
+ const delivery={name:'Fictional Recipient',phone:'0123456789',address1:'Test home',postcode:'50000',city:'KL',state:'Kuala Lumpur',country:'Malaysia'};
+ await test('/api/action',{action:'saveDelivery',delivery},changed);assert.equal((await state(changed)).student.delivery.address1,'Test home');
+ await test('/api/action',{...profile,action:'saveProfile',name:'Updated Student'},changed);
+ const st=await state(changed);assert.equal(st.student.delivery.address1,'Test home');assert.equal(st.student.name,'Updated Student');
+ await test('/api/action',{action:'saveSiteSettings',supportEmail:'support@example.test'},changed,403);
+ await test('/api/action',{action:'saveSiteSettings',supportEmail:'support@example.test',supportPhone:'0123456789',supportHours:'Mon–Fri 9am–5pm'},admin);
+ assert.equal((await(await test('/api/catalog')).json()).siteSettings.supportEmail,'support@example.test');
+ // Exercise expiry by expiring an actual generated digest.
+ await test('/api/auth/forgot-password',{email:profile.email});
+ const rawRow=await raw(),s=JSON.parse(rawRow.state),acct=s.accounts.find(a=>a.email===profile.email);
+ const expiredToken=emails.at(-1).text.match(/#public\/reset-password\/([a-f0-9]{64})/)[1];
+ acct.passwordReset.expires=Date.now()-1;await DB.prepare('UPDATE portal_state SET state=?,revision=revision+1 WHERE owner=?').bind(JSON.stringify(s),'private-demo').run();
+ await test('/api/auth/reset-password',{token:expiredToken,password:'changed-password123',confirmPassword:'changed-password123'},'',400);
+ console.log('PASS password confirmation, private single-use email link, cooldown, expiration, previous-session revocation, change password, separate address/profile, settings permissions and public contact sync.');
+}finally{globalThis.fetch=originalFetch}
